@@ -361,9 +361,11 @@ fn menu_option(
         .h(28.0)
         .px(10.0_f32)
         .cursor(CursorIcon::Pointer)
+        // Lit, it is filled RED with GROUND on it, as a menu's lit row is in
+        // every Minka app (28/11/2026).
         .dyn_style(move |s| {
             s.bg(if hovered.get() {
-                color(RED_DIM)
+                color(RED)
             } else {
                 Color::TRANSPARENT
             })
@@ -389,7 +391,9 @@ fn menu_option(
                     )
                     .letter_spacing(1.0_f32)
                     .dyn_style(move |s| {
-                        s.text_color(if signal_name == "KILL" && !hovered.get() {
+                        s.text_color(if hovered.get() {
+                            color(GROUND)
+                        } else if signal_name == "KILL" {
                             color(RED)
                         } else {
                             color(TEXT)
@@ -397,7 +401,11 @@ fn menu_option(
                     }),
                 )
                 .child(div().flex_1())
-                .child(mono_text(hint, FONT_SIZE - 3.0, TEXT_FAINT)),
+                .child(
+                    mono_text(hint, FONT_SIZE - 3.0, TEXT_FAINT).dyn_style(move |s| {
+                        s.text_color(color(if hovered.get() { GROUND } else { TEXT_FAINT }))
+                    }),
+                ),
         )
 }
 
