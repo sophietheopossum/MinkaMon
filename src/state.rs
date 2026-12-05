@@ -5,6 +5,7 @@ use crate::model::*;
 use anti_webui::prelude::*;
 use anti_webui::shell::{Layer, LayerHandle, Process, RunningProcess};
 use minka_instance::{Event, Instance};
+use minka_ipc::{IpcClient, IpcEvent};
 use minka_settings::Layout;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -117,12 +118,21 @@ pub struct AppState {
     pad_lift_generation: Rc<Cell<u64>>,
     service_tick: Rc<Cell<u64>>,
     settings_mtime: Rc<Cell<Option<SystemTime>>>,
-    instance: Rc<Instance>,
+    /// The claim to be the session's one MinkaMon; `None` only in a test.
+    instance: Option<Rc<Instance>>,
     pub ipc: Rc<IpcController>,
 }
 
 impl AppState {
     pub fn new(instance: Instance) -> Self {
+        Self::with(Some(instance))
+    }
+
+    /// The state of a MinkaMon that holds `instance`, its claim to be the
+    /// one MinkaMon of the session. `new` is this with the claim `main`
+    /// made; a test has none, since it must not claim the session's lock,
+    /// and then no launch is ever turned away.
+    fn with(instance: Option<Instance>) -> Self {
         Self {
             sample: signal(Value::Null),
             meta: signal(Value::Null),
@@ -154,7 +164,7 @@ impl AppState {
             pad_lift_generation: Rc::new(Cell::new(0)),
             service_tick: Rc::new(Cell::new(0)),
             settings_mtime: Rc::new(Cell::new(None)),
-            instance: Rc::new(instance),
+            instance: instance.map(Rc::new),
             ipc: Rc::new(IpcController::new()),
         }
     }
@@ -371,6 +381,7 @@ impl AppState {
 
     pub fn start_services(&self) {
         self.poll_settings();
+        self.listen(IpcClient::socket_path());
         schedule_service(self.clone());
     }
 
@@ -607,16 +618,27 @@ impl AppState {
         // (`Instance::on_turned_away`): on the ScreenPad the answer is to
         // lift the layer, which only this thread can do. Requests are not
         // for MinkaMon: dropping one closes its connection.
-        let events = self.instance.events().try_iter();
-        let turned_away = events.filter(|event| matches!(event, Event::TurnedAway));
-        if turned_away.count() > 0 {
+        let turned_away = self.instance.as_ref().is_some_and(|instance| {
+            let events = instance.events().try_iter();
+            events
+                .filter(|event| matches!(event, Event::TurnedAway))
+                .count()
+                > 0
+        });
+        if turned_away {
             self.on_duplicate();
         }
         if tick % 5 == 1 {
             self.poll_settings();
             self.prune_window_handles();
         }
+        self.tick_link();
+    }
 
+    /// What every tick does for the link to the compositor. The compositor's
+    /// events are not waited for here: each is handled as it arrives
+    /// (`on_ipc_event`).
+    fn tick_link(&self) {
         let active = self.ipc_active();
         let leader = !self.open_windows.with_untracked(|open| open.is_empty())
             && (self.pad_mode.get_untracked()
@@ -626,28 +648,46 @@ impl AppState {
                 ));
         self.leader_visible.set_if_changed(leader);
         if active {
+            // Asked on every tick, not only for the answer: the request
+            // renews the compositor's two-second lease for `windows.rects`,
+            // which it sends only to a client that holds one.
             self.ipc.ensure_started();
             self.ipc.request_windows();
         }
+    }
 
-        let events = self.ipc.take_events();
-        if !events.is_empty() {
-            let update = self
-                .ipc_data
-                .update(|data| self.ipc.apply_events(data, events));
-            if update.just_connected && active {
-                self.ipc.request_windows();
-                if self.overview_pending.get_untracked() {
-                    self.ipc.request_geometry();
-                }
+    /// Makes the way for the compositor's events at `socket` to this
+    /// thread (`IpcController::listen`). Called from `start_services`, and
+    /// so from the app's root, under whose owner the way then lives: for as
+    /// long as MinkaMon runs, whichever of its windows come and go.
+    fn listen(&self, socket: Option<PathBuf>) {
+        let state = self.clone();
+        self.ipc
+            .listen(socket, move |event| state.on_ipc_event(event));
+    }
+
+    /// Folds one event from the compositor into the state. It runs on the UI
+    /// thread as the event arrives, before the next frame, and several that
+    /// arrived together run one after another in the order they came.
+    fn on_ipc_event(&self, event: IpcEvent) {
+        if !self.ipc_data.is_alive() {
+            return;
+        }
+        // The data is changed first, and what follows reads it again and
+        // asks the compositor: that runs once `update` has returned.
+        let update = self.ipc_data.update(|data| data.apply_event(event));
+        if update.just_connected && self.ipc_active() {
+            self.ipc.request_windows();
+            if self.overview_pending.get_untracked() {
+                self.ipc.request_geometry();
             }
-            if update.windows_changed {
-                self.claim_roles();
-                self.try_arrange_overview();
-            }
-            if update.geometry_changed {
-                self.try_arrange_overview();
-            }
+        }
+        if update.windows_changed {
+            self.claim_roles();
+            self.try_arrange_overview();
+        }
+        if update.geometry_changed {
+            self.try_arrange_overview();
         }
     }
 }
@@ -657,4 +697,419 @@ fn schedule_service(state: AppState) {
         state.service_tick();
         schedule_service(state);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::tests::{ARRIVED, wait};
+    use anti_webui::core::Ui;
+    use anti_webui::core::window::{WindowId, current_window, in_window, start_root, take_opens};
+    use minka_ipc::fake::Fake;
+    use serde_json::json;
+
+    /// A MinkaMon as `Shell::run` starts one, with no surface: a root that
+    /// lives as long as the app, and in it the state and its way for the
+    /// compositor's events.
+    struct Running {
+        state: AppState,
+        /// The root, which is a window with no surface to the toolkit.
+        root: WindowId,
+    }
+
+    /// Starts a root as the toolkit's `run_shell` does and, in it, what
+    /// `shell_root` starts through `start_services`, less what wants a
+    /// session: the sampler (a process), the settings file, the outputs and
+    /// the claim to the instance's lock. The compositor is `fake`. The
+    /// service ticker is set up as in the app and never fires: a test runs
+    /// the channel and no timer (`wait`).
+    fn monitor(fake: &Fake) -> Running {
+        let made: Rc<RefCell<Option<AppState>>> = Rc::default();
+        let out = made.clone();
+        let socket = fake.socket.clone();
+        let handle = current_window();
+        let root = handle.id();
+        start_root(
+            handle,
+            Box::new(move || {
+                let state = AppState::with(None);
+                state.listen(Some(socket));
+                schedule_service(state.clone());
+                *out.borrow_mut() = Some(state);
+            }),
+        );
+        let state = made.borrow_mut().take().expect("the root ran");
+        Running { state, root }
+    }
+
+    /// The main window floats and a satellite is open beside it: what makes
+    /// MinkaMon talk to the compositor (`ipc_active`).
+    fn open_a_satellite(state: &AppState) {
+        state.main_host.set(MainHost::Floating);
+        state.open_windows.update(|open| open.push(WindowKind::Cpu));
+    }
+
+    /// A window as `workspaces.get` gives it, 300 by 200 at (`x`, 20).
+    fn window(id: &str, title: &str, role: Option<&str>, x: f64) -> Value {
+        json!({
+            "id": id,
+            "title": title,
+            "role": role,
+            "minimized": false,
+            "fullscreen": false,
+            "lastFocusedAt": 1.0,
+            "rect": { "x": x, "y": 20.0, "width": 300.0, "height": 200.0 },
+        })
+    }
+
+    /// A `workspaces.get` result: one monitor with one workspace, and on it
+    /// `windows`.
+    fn view(windows: &[Value]) -> Value {
+        json!({
+            "currentMonitor": "eDP-1",
+            "monitors": [{
+                "name": "eDP-1",
+                "workspaces": [{ "index": 1, "active": true, "windows": windows }],
+            }],
+        })
+    }
+
+    /// The main window and the CPU satellite, each with the role MinkaMon
+    /// claims for it.
+    fn claimed() -> Vec<Value> {
+        let cpu = WindowKind::Cpu;
+        vec![
+            window("w1", MAIN_TITLE, Some(MAIN_ROLE), 100.0),
+            window("w2", &cpu.title(), Some(&cpu.role()), 700.0),
+        ]
+    }
+
+    /// A session with `windows`, which answers nothing else.
+    fn session(windows: Vec<Value>) -> impl Fn(&Value) -> Option<Value> + Send + 'static {
+        move |request| {
+            (request["method"] == "workspaces.get").then(|| json!({ "result": view(&windows) }))
+        }
+    }
+
+    /// The windows the state holds, in the view's order: (id, where its
+    /// left edge is).
+    fn held(state: &AppState) -> Vec<(String, f64)> {
+        state.ipc_data.with_untracked(|data| {
+            data.windows
+                .iter()
+                .map(|window| (window.id.clone(), window.rect.x))
+                .collect()
+        })
+    }
+
+    fn connected(state: &AppState) -> bool {
+        state.ipc_data.with_untracked(|data| data.connected)
+    }
+
+    /// How many times the service ticker has fired.
+    fn ticks(state: &AppState) -> u64 {
+        state.service_tick.get()
+    }
+
+    /// A `windows.rects` payload that puts the window `id` at (`x`, 48).
+    fn moved(id: &str, x: f64) -> Value {
+        json!({ "windows": [{ "id": id, "x": x, "y": 48.0, "width": 300.0, "height": 200.0 }] })
+    }
+
+    #[test]
+    fn on_connecting_the_windows_are_asked_for_and_their_roles_claimed() {
+        // The main window has no role yet; the satellite has its own.
+        let cpu = WindowKind::Cpu;
+        let fake = Fake::new(
+            "mon-connect",
+            session(vec![
+                window("w1", MAIN_TITLE, None, 100.0),
+                window("w2", &cpu.title(), Some(&cpu.role()), 700.0),
+            ]),
+        );
+        let Running { state, .. } = monitor(&fake);
+        open_a_satellite(&state);
+        // As MinkaMon starts: no client, and nothing is known.
+        assert!(!state.ipc.started());
+        assert!(!connected(&state));
+        assert_eq!(held(&state), []);
+
+        // What the first tick with a satellite open does, and a raise. A
+        // second time starts no second client.
+        state.ipc.ensure_started();
+        state.ipc.ensure_started();
+        wait("the windows and the claim", || fake.received().len() == 2);
+        assert!(connected(&state));
+        assert_eq!(
+            held(&state),
+            [("w1".to_owned(), 100.0), ("w2".to_owned(), 700.0)]
+        );
+        // On connecting the windows were asked for, under the token of the
+        // lease for `windows.rects`. When they came, the role of the main
+        // window was claimed, and no other: the satellite has its own.
+        let received = fake.received();
+        assert_eq!(received[0].1["method"], "workspaces.get");
+        assert_eq!(received[0].1["params"], json!({ "rectsLease": "minkamon" }));
+        assert_eq!(received[1].1["method"], "windows.identify");
+        assert_eq!(
+            received[1].1["params"],
+            json!({ "windowId": "w1", "role": MAIN_ROLE })
+        );
+        assert!(received.iter().all(|(connection, _)| *connection == 1));
+        // It took no tick: the ticker has not fired.
+        assert_eq!(ticks(&state), 0);
+    }
+
+    #[test]
+    fn a_view_the_compositor_broadcasts_is_folded_in_with_no_timer_firing() {
+        let fake = Fake::new("mon-broadcast", session(claimed()));
+        let Running { state, .. } = monitor(&fake);
+        open_a_satellite(&state);
+        state.ipc.ensure_started();
+        wait("the first windows", || held(&state).len() == 2);
+
+        let gpu = WindowKind::Gpu;
+        let mut now = claimed();
+        now.push(window("w3", &gpu.title(), Some(&gpu.role()), 1300.0));
+        fake.broadcast("workspaces.changed", view(&now));
+        wait("the broadcast windows", || held(&state).len() == 3);
+        assert_eq!(held(&state)[2], ("w3".to_owned(), 1300.0));
+        // Only the channel ran. The 200 ms ticker is set up, as in the app,
+        // and has not fired once: the windows changed without it.
+        assert_eq!(ticks(&state), 0);
+        // Every window has its role, so nothing was asked but the windows,
+        // on connecting.
+        assert_eq!(fake.methods(), ["workspaces.get"]);
+    }
+
+    #[test]
+    fn a_windows_rects_message_moves_a_window_with_no_timer_firing() {
+        let fake = Fake::new("mon-rects", session(claimed()));
+        let Running { state, .. } = monitor(&fake);
+        open_a_satellite(&state);
+        state.ipc.ensure_started();
+        wait("the first windows", || held(&state).len() == 2);
+
+        // What the compositor sends a lease holder as a window is dragged.
+        fake.broadcast("windows.rects", moved("w2", 640.0));
+        wait("the moved window", || held(&state)[1].1 == 640.0);
+        let satellite = state
+            .ipc_data
+            .with_untracked(|data| data.windows[1].clone());
+        assert_eq!(
+            satellite.rect,
+            RectF {
+                x: 640.0,
+                y: 48.0,
+                width: 300.0,
+                height: 200.0,
+            }
+        );
+        // The main window stays where it was, and the leader line's other
+        // end with it.
+        assert_eq!(held(&state)[0], ("w1".to_owned(), 100.0));
+        assert_eq!(ticks(&state), 0);
+        assert_eq!(fake.methods(), ["workspaces.get"]);
+    }
+
+    #[test]
+    fn a_broadcast_minkamon_does_not_handle_never_reaches_the_ui_thread() {
+        let fake = Fake::new("mon-unhandled", session(claimed()));
+        let Running { state, .. } = monitor(&fake);
+        open_a_satellite(&state);
+        state.ipc.ensure_started();
+        wait("the first windows", || held(&state).len() == 2);
+        // Two events have reached this thread: "connected", and the answer.
+        assert_eq!(ARRIVED.get(), 2);
+
+        // Three lines in one write: two broadcasts MinkaMon has no use for
+        // (the compositor sends every client every broadcast), then one it
+        // handles. They come down one connection in order, so once the last
+        // has arrived the first two have been through MinkaIPC's thread.
+        fake.say(format!(
+            "{}\n{}\n{}",
+            json!({ "event": "snap.preview", "payload": { "monitor": "eDP-1" } }),
+            json!({ "event": "ui.startMenu", "payload": { "action": "toggle" } }),
+            json!({ "event": "windows.rects", "payload": moved("w2", 640.0) }),
+        ));
+        wait("the moved window", || held(&state)[1].1 == 640.0);
+        assert_eq!(ARRIVED.get(), 3, "only windows.rects came through");
+    }
+
+    #[test]
+    fn events_still_arrive_after_the_window_that_started_the_client_has_closed() {
+        let fake = Fake::new("mon-later", session(claimed()));
+        let Running { state, root } = monitor(&fake);
+        open_a_satellite(&state);
+        assert!(!state.ipc.started());
+
+        // The main window: opened from the root after the way was made, a
+        // window of its own with an owner of its own. The client is started
+        // in it, as a click on "overview" there starts it when no tick has
+        // yet (`full_overview` asks for the geometry).
+        let asking = state.clone();
+        in_window(root, || {
+            open_window(WindowOptions::new().title("later"), move || {
+                asking.ipc.request_geometry();
+                div()
+            });
+        });
+        let mut opens = take_opens();
+        assert_eq!(opens.len(), 1, "one window was asked for");
+        let mut main = Ui::open(opens.remove(0));
+        main.update();
+        assert_ne!(main.window(), root);
+        assert!(state.ipc.started());
+
+        // The main window goes, as it does when the ScreenPad takes MinkaMon
+        // over: what its root owns is disposed, and its window is forgotten.
+        main.close();
+
+        // The way was made in the app's root, not in that window, so it is
+        // still there: the connection is heard of and the windows asked for
+        // and held,
+        wait("the windows", || held(&state).len() == 2);
+        assert!(connected(&state));
+        // and a window that moves is followed.
+        fake.broadcast("windows.rects", moved("w2", 640.0));
+        wait("the moved window", || held(&state)[1].1 == 640.0);
+        assert_eq!(ticks(&state), 0);
+    }
+
+    #[test]
+    fn every_tick_asks_for_the_windows_while_a_satellite_is_open_and_none_otherwise() {
+        let fake = Fake::new("mon-lease", |_| None);
+        let Running { state, .. } = monitor(&fake);
+        // No satellite: a tick starts no client,
+        state.tick_link();
+        assert!(!state.ipc.started());
+        assert!(!state.leader_visible.get_untracked());
+        // and when one is started (a raise does that), neither connecting
+        // nor a tick asks anything.
+        state.ipc.ensure_started();
+        wait("the connection", || connected(&state));
+        state.tick_link();
+
+        // A satellite is open: every tick asks for the windows, under the
+        // token that renews the lease for `windows.rects`.
+        open_a_satellite(&state);
+        state.tick_link();
+        state.tick_link();
+        assert!(state.leader_visible.get_untracked());
+
+        // It closes: the ticks ask no more. A request of another kind after
+        // them, to tell what was sent before it: requests go down one
+        // connection in order.
+        state.open_windows.update(|open| open.clear());
+        state.tick_link();
+        state.tick_link();
+        assert!(!state.leader_visible.get_untracked());
+        state.ipc.request_geometry();
+        let asked: Vec<(Value, Value)> = fake
+            .wait_for(3)
+            .into_iter()
+            .map(|(_, request)| (request["method"].clone(), request["params"].clone()))
+            .collect();
+        let lease = json!({ "rectsLease": "minkamon" });
+        assert_eq!(
+            asked,
+            [
+                (json!("workspaces.get"), lease.clone()),
+                (json!("workspaces.get"), lease),
+                (json!("debug.geometry"), json!({})),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_overview_is_arranged_as_the_answers_arrive() {
+        // The seven windows of an overview, in the order of their ids, each
+        // with its role, on a monitor whose usable area is 1920 by 1080.
+        const ROLES: [&str; 7] = [
+            MAIN_ROLE,
+            "minkamon.cpu",
+            "minkamon.gpu",
+            "minkamon.network",
+            "minkamon.memory",
+            "minkamon.disk",
+            "minkamon.globe",
+        ];
+        let windows: Vec<Value> = ROLES
+            .iter()
+            .enumerate()
+            .map(|(at, role)| window(&format!("w{at}"), "a window", Some(role), 100.0))
+            .collect();
+        let geometry = json!({ "usable": {
+            "eDP-1": { "x": 0.0, "y": 0.0, "width": 1920.0, "height": 1080.0 },
+        } });
+        let fake = Fake::new("mon-overview", move |request| {
+            let result = match request["method"].as_str() {
+                Some("workspaces.get") => view(&windows),
+                Some("debug.geometry") => geometry.clone(),
+                _ => return None,
+            };
+            Some(json!({ "result": result }))
+        });
+        let Running { state, root } = monitor(&fake);
+
+        // The click on "overview". It asks for the six satellites, which no
+        // test opens, and starts the client.
+        in_window(root, || state.full_overview());
+        assert_eq!(take_opens().len(), 6);
+        assert!(state.overview_pending.get_untracked());
+        assert!(state.ipc.started());
+
+        // Connected, the windows, the geometry: as the last of them arrives
+        // each window is put in its place, and the overview is done.
+        wait("the windows to be placed", || {
+            fake.asked("windows.setRect").len() == 7
+        });
+        assert!(!state.overview_pending.get_untracked());
+        let placed = fake.asked("windows.setRect");
+        let ids: Vec<&str> = placed
+            .iter()
+            .map(|(_, request)| request["params"]["windowId"].as_str().unwrap())
+            .collect();
+        // Memory, disk and network down the left, the main window in the
+        // middle, CPU, GPU and the globe down the right.
+        assert_eq!(ids, ["w4", "w5", "w3", "w0", "w1", "w2", "w6"]);
+        // Memory: 10 from the corner, 32% of the width and 40% of the
+        // height less the gaps, and 14 more on every side for the frame the
+        // compositor draws.
+        assert_eq!(
+            placed[0].1["params"],
+            json!({ "windowId": "w4", "x": -4.0, "y": -4.0, "width": 642.0, "height": 444.0 })
+        );
+        assert!(!fake.asked("workspaces.get").is_empty());
+        assert!(!fake.asked("debug.geometry").is_empty());
+        // No tick took part.
+        assert_eq!(ticks(&state), 0);
+    }
+
+    #[test]
+    fn a_session_that_goes_is_said_and_the_next_is_asked_for_its_windows() {
+        let fake = Fake::new("mon-gone", session(claimed()));
+        let Running { state, .. } = monitor(&fake);
+        open_a_satellite(&state);
+        state.ipc.ensure_started();
+        wait("the first windows", || held(&state).len() == 2);
+        assert!(connected(&state));
+
+        // The session goes, and stays away until this test has looked.
+        fake.leave();
+        wait("the disconnect", || !connected(&state));
+        // The windows it last told of stay as they were.
+        assert_eq!(held(&state).len(), 2);
+
+        // A session is there again: MinkaIPC finds it within a second, and
+        // its windows are asked for, on the new connection.
+        fake.come_back();
+        wait("the new session to be asked", || {
+            fake.asked("workspaces.get").len() == 2
+        });
+        assert!(connected(&state));
+        let asked = fake.asked("workspaces.get");
+        assert_eq!((asked[0].0, asked[1].0), (1, 2));
+        assert_eq!(ticks(&state), 0);
+    }
 }

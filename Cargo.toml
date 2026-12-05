@@ -23,8 +23,14 @@ minka-settings = { path = "../minka-settings" }
 # The toolkit is MinkaDE's AntiWebUI submodule, a sibling of this one, so every Minka app
 # builds the same revision and a toolkit fix reaches them all.
 anti-webui = { path = "../AntiWebUI/src/anti-webui", default-features = false, features = ["wayland", "wayland-shell", "shell-apps", "shell-process"] }
-calloop = { version = "0.14", default-features = false }
+# The client of the compositor's IPC socket, which every Minka app shares. Its thread hands
+# each event to the UI thread as it arrives (src/ipc.rs).
 minka-ipc = { package = "MinkaIPC", path = "../MinkaIPC" }
 serde_json = "1"
 # MinkaDE's palette (generated from Proustite.qml), shared by every app.
 proustite = { path = "../Proustite" }
+
+[dev-dependencies]
+# For tests only: MinkaIPC's stand-in compositor (its src/fake.rs), which its own tests and
+# the other apps' use too.
+minka-ipc = { package = "MinkaIPC", path = "../MinkaIPC", features = ["fake"] }

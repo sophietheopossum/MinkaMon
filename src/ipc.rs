@@ -1,16 +1,21 @@
 //! ShojiWM IPC state for leader lines and overview arrangement.
 //!
-//! Transport is the shared `MinkaIPC` crate. This module owns the parsed
-//! window view and the geometry maths that the QML `ShojiIpc` service and
-//! `LeaderOverlay` performed. Raising the main window is not done over this
-//! connection: it is `raise.rs`, on `minka_ipc::raise`.
+//! Transport is the shared `MinkaIPC` crate, whose thread hands each event,
+//! as its line arrives, to the UI thread through the toolkit's channel
+//! (`IpcController::listen`): an event is handled before the next frame and
+//! nothing polls for it. This module owns the parsed window view and the
+//! geometry maths that the QML `ShojiIpc` service and `LeaderOverlay`
+//! performed. Raising the main window is not done over this connection: it
+//! is `raise.rs`, on `minka_ipc::raise`.
 
 use crate::model::{WindowKind, Zone, arr_at, at, bool_at, f64_at, obj_at, str_at};
-use calloop::channel::Channel;
+use anti_webui::prelude::{UiSender, ui_channel};
 use minka_ipc::{IpcClient, IpcEvent};
 use serde_json::{Value, json};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -135,6 +140,8 @@ impl IpcData {
     }
 }
 
+/// What one event changed, for the state to act on as the event arrives
+/// (`AppState::on_ipc_event`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IpcUpdate {
     pub windows_changed: bool,
@@ -142,12 +149,63 @@ pub struct IpcUpdate {
     pub just_connected: bool,
 }
 
-/// Lazily-started ShojiWM client. MinkaIPC's I/O thread reconnects forever;
-/// this controller is polled from the UI service ticker.
+impl IpcData {
+    /// Folds one event from the compositor into the data and says what it
+    /// changed.
+    pub fn apply_event(&mut self, event: IpcEvent) -> IpcUpdate {
+        let mut update = IpcUpdate::default();
+        match event {
+            IpcEvent::Connected => {
+                self.connected = true;
+                update.just_connected = true;
+            }
+            IpcEvent::Disconnected => {
+                self.connected = false;
+            }
+            IpcEvent::Broadcast { event, payload } => match event.as_str() {
+                "workspaces.changed" => {
+                    self.apply_view(&payload);
+                    update.windows_changed = true;
+                }
+                "windows.rects" => {
+                    self.apply_rects(&payload);
+                    update.windows_changed = true;
+                }
+                _ => {}
+            },
+            IpcEvent::Response { result, .. } => {
+                if let Ok(value) = result {
+                    if value.get("monitors").is_some() {
+                        self.apply_view(&value);
+                        update.windows_changed = true;
+                    } else if value.get("usable").is_some() {
+                        self.apply_geometry(&value);
+                        update.geometry_changed = true;
+                    }
+                }
+            }
+        }
+        update
+    }
+}
+
+/// The broadcasts MinkaMon handles. The compositor sends every client every
+/// broadcast: MinkaIPC's thread hands these on and drops the rest, so no
+/// other wakes the UI thread.
+const BROADCASTS: [&str; 2] = ["workspaces.changed", "windows.rects"];
+
+/// What `listen` leaves for `ensure_started`: where the compositor's socket
+/// is, and the way to the UI thread for what comes from it.
+type Way = (PathBuf, UiSender<IpcEvent>);
+
+/// ShojiWM client, started when it is first needed (`ensure_started`).
+/// MinkaIPC's I/O thread reconnects forever and hands each event, as its
+/// line arrives, to the UI thread, down the way `listen` made when the app
+/// started. Nothing polls for an event.
 pub struct IpcController {
     client: RefCell<Option<Arc<IpcClient>>>,
-    events: RefCell<Option<Channel<IpcEvent>>>,
-    started: Cell<bool>,
+    /// There from `listen` until the client is started with it.
+    way: RefCell<Option<Way>>,
 }
 
 impl Default for IpcController {
@@ -160,20 +218,70 @@ impl IpcController {
     pub fn new() -> Self {
         Self {
             client: RefCell::new(None),
-            events: RefCell::new(None),
-            started: Cell::new(false),
+            way: RefCell::new(None),
         }
     }
 
-    pub fn ensure_started(&self) {
-        if self.started.get() {
+    /// Makes the way to the UI thread for the compositor's events: once the
+    /// client runs (`ensure_started`), `on_event` is called on the UI thread
+    /// with each event as it arrives, before the next frame. Nothing waits
+    /// for a timer. No client is started here: MinkaMon talks to the
+    /// compositor only once it has a use for it.
+    ///
+    /// Call it once, from the app's root (`AppState::start_services`). The
+    /// toolkit's channel stops with the owner it is made under, and its
+    /// closure runs in the window it is made in. The client is first needed
+    /// on a tick of the service timer, whose callback has no owner, or in a
+    /// click in the main window, which closes and opens again with the
+    /// ScreenPad: a channel made then would never be taken down, or would
+    /// run in a window that is gone. So the channel is made here, under the
+    /// root, and only the client waits.
+    pub fn listen(&self, socket: Option<PathBuf>, on_event: impl Fn(IpcEvent) + 'static) {
+        let Some(socket) = socket else {
+            minka_note::note!(
+                "minkamon: XDG_RUNTIME_DIR or WAYLAND_DISPLAY is not set: there is no compositor \
+                 to talk to"
+            );
             return;
+        };
+        let inbox = ui_channel(move |event: IpcEvent| {
+            #[cfg(test)]
+            tests::ARRIVED.with(|arrived| arrived.set(arrived.get() + 1));
+            on_event(event);
+        });
+        *self.way.borrow_mut() = Some((socket, inbox));
+    }
+
+    /// Starts the client on the way `listen` made, the first time it is
+    /// called after it; after that, and with no way made (no socket), it
+    /// does nothing. A client that cannot be started is not tried again.
+    pub fn ensure_started(&self) {
+        // Taken out in a statement of its own, so nothing is borrowed while
+        // the thread is started.
+        let way = self.way.borrow_mut().take();
+        let Some((socket, inbox)) = way else {
+            return;
+        };
+        // On MinkaIPC's thread, for each event as its line arrives.
+        let sink = move |event: IpcEvent| {
+            if event.is_for(&BROADCASTS) {
+                inbox.send(event);
+            }
+            ControlFlow::Continue(())
+        };
+        match IpcClient::spawn_to(socket, sink) {
+            Ok(client) => *self.client.borrow_mut() = Some(client),
+            Err(e) => minka_note::note!(
+                "minkamon: no thread for the compositor's socket, so there are no leader lines \
+                 and no overview: {e}"
+            ),
         }
-        self.started.set(true);
-        if let Ok((client, events)) = IpcClient::spawn() {
-            *self.client.borrow_mut() = Some(client);
-            *self.events.borrow_mut() = Some(events);
-        }
+    }
+
+    /// Whether a client was started, for a test to tell.
+    #[cfg(test)]
+    pub(crate) fn started(&self) -> bool {
+        self.client.borrow().is_some()
     }
 
     fn request(&self, method: &str, params: Value) -> Option<u64> {
@@ -210,58 +318,6 @@ impl IpcController {
                 "height": rect.height.round(),
             }),
         );
-    }
-
-    /// Takes all currently pending events without touching UI state.
-    pub fn take_events(&self) -> Vec<IpcEvent> {
-        let mut taken = Vec::new();
-        let events = self.events.borrow();
-        let Some(channel) = events.as_ref() else {
-            return taken;
-        };
-        while let Ok(event) = channel.try_recv() {
-            taken.push(event);
-        }
-        taken
-    }
-
-    /// Applies events previously returned by [`Self::take_events`].
-    pub fn apply_events(&self, data: &mut IpcData, taken: Vec<IpcEvent>) -> IpcUpdate {
-        let mut update = IpcUpdate::default();
-        for event in taken {
-            match event {
-                IpcEvent::Connected => {
-                    data.connected = true;
-                    update.just_connected = true;
-                }
-                IpcEvent::Disconnected => {
-                    data.connected = false;
-                }
-                IpcEvent::Broadcast { event, payload } => match event.as_str() {
-                    "workspaces.changed" => {
-                        data.apply_view(&payload);
-                        update.windows_changed = true;
-                    }
-                    "windows.rects" => {
-                        data.apply_rects(&payload);
-                        update.windows_changed = true;
-                    }
-                    _ => {}
-                },
-                IpcEvent::Response { result, .. } => {
-                    if let Ok(value) = result {
-                        if value.get("monitors").is_some() {
-                            data.apply_view(&value);
-                            update.windows_changed = true;
-                        } else if value.get("usable").is_some() {
-                            data.apply_geometry(&value);
-                            update.geometry_changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        update
     }
 }
 
@@ -420,4 +476,180 @@ pub fn leader_lines(
         }
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use anti_webui::core::channel::pump;
+    use minka_ipc::fake::until;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How many events have reached this thread from the socket's: what
+        /// MinkaIPC's thread let through, counted as the channel hands each
+        /// over.
+        pub(crate) static ARRIVED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Lets what has come from the socket's thread reach this one, until
+    /// `done` says so. A test fails if that takes ten seconds. Only the
+    /// channel is run: no timer fires in a test, MinkaMon's service ticker
+    /// included.
+    pub(crate) fn wait(what: &str, mut done: impl FnMut() -> bool) {
+        until(what, || {
+            pump();
+            done()
+        });
+    }
+
+    #[test]
+    fn with_no_way_made_nothing_is_started() {
+        // Before `listen`, a request is dropped, as one made while
+        // disconnected is.
+        let ipc = IpcController::new();
+        ipc.ensure_started();
+        ipc.request_windows();
+        ipc.identify("w1", MAIN_ROLE);
+        assert!(!ipc.started());
+        // With no socket in the environment `listen` makes no way, so there
+        // is still nothing to start, and no event ever comes.
+        ipc.listen(None, |event| panic!("{event:?} with no socket"));
+        assert!(ipc.way.borrow().is_none());
+        ipc.ensure_started();
+        ipc.request_geometry();
+        assert!(!ipc.started());
+    }
+
+    fn broadcast(event: &str, payload: Value) -> IpcEvent {
+        IpcEvent::Broadcast {
+            event: event.to_owned(),
+            payload,
+        }
+    }
+
+    fn answer(result: Result<Value, Value>) -> IpcEvent {
+        IpcEvent::Response { id: 1, result }
+    }
+
+    /// One monitor with one workspace, and on it windows of these ids, each
+    /// 300 by 200 at (100, 20).
+    fn view(ids: &[&str]) -> Value {
+        let windows: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "title": format!("window {id}"),
+                    "rect": { "x": 100.0, "y": 20.0, "width": 300.0, "height": 200.0 },
+                })
+            })
+            .collect();
+        json!({ "monitors": [{ "name": "eDP-1", "workspaces": [{ "windows": windows }] }] })
+    }
+
+    /// What `update` says changed: (windows, geometry, just connected).
+    fn said(update: IpcUpdate) -> (bool, bool, bool) {
+        (
+            update.windows_changed,
+            update.geometry_changed,
+            update.just_connected,
+        )
+    }
+
+    fn ids(data: &IpcData) -> Vec<&str> {
+        data.windows.iter().map(|w| w.id.as_str()).collect()
+    }
+
+    #[test]
+    fn an_event_is_folded_into_the_data_and_says_what_it_changed() {
+        let mut data = IpcData::default();
+        // The connection, coming and going.
+        assert_eq!(
+            said(data.apply_event(IpcEvent::Connected)),
+            (false, false, true)
+        );
+        assert!(data.connected);
+        assert_eq!(
+            said(data.apply_event(IpcEvent::Disconnected)),
+            (false, false, false)
+        );
+        assert!(!data.connected);
+
+        // The windows: as the answer to `workspaces.get`, and as a broadcast.
+        let got = data.apply_event(answer(Ok(view(&["a", "b"]))));
+        assert_eq!(said(got), (true, false, false));
+        assert_eq!(ids(&data), ["a", "b"]);
+        let changed = data.apply_event(broadcast("workspaces.changed", view(&["a", "b", "c"])));
+        assert_eq!(said(changed), (true, false, false));
+        assert_eq!(ids(&data), ["a", "b", "c"]);
+
+        // A window moved: its rect and its drag tab, and no other window's.
+        // A window the data does not hold is passed over.
+        let rects = json!({ "windows": [
+            { "id": "b", "x": 640.0, "y": 48.0, "width": 320.0, "height": 240.0,
+              "dragTab": { "x": 650.0, "y": 30.0, "width": 80.0, "height": 18.0 } },
+            { "id": "gone", "x": 1.0, "y": 2.0, "width": 3.0, "height": 4.0 },
+        ] });
+        let moved = data.apply_event(broadcast("windows.rects", rects));
+        assert_eq!(said(moved), (true, false, false));
+        let there = RectF {
+            x: 100.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        assert_eq!(data.windows[0].rect, there);
+        assert_eq!(data.windows[0].drag_tab, None);
+        assert_eq!(
+            data.windows[1].rect,
+            RectF {
+                x: 640.0,
+                y: 48.0,
+                width: 320.0,
+                height: 240.0,
+            }
+        );
+        assert_eq!(
+            data.windows[1].drag_tab,
+            Some(RectF {
+                x: 650.0,
+                y: 30.0,
+                width: 80.0,
+                height: 18.0,
+            })
+        );
+        assert_eq!(data.windows[2].rect, there);
+        assert_eq!(ids(&data), ["a", "b", "c"]);
+
+        // The usable area of each monitor, as the answer to `debug.geometry`.
+        let usable = json!({ "usable": { "eDP-1": { "x": 0.0, "y": 44.0, "width": 1920.0, "height": 1036.0 } } });
+        assert_eq!(
+            said(data.apply_event(answer(Ok(usable)))),
+            (false, true, false)
+        );
+        assert_eq!(
+            data.usable.get("eDP-1"),
+            Some(&RectF {
+                x: 0.0,
+                y: 44.0,
+                width: 1920.0,
+                height: 1036.0,
+            })
+        );
+
+        // Nothing else changes anything: an answer that is neither (to
+        // `windows.identify`, say), an error, and a broadcast MinkaMon has
+        // no use for, should one ever reach it.
+        for event in [
+            answer(Ok(json!({ "ok": true }))),
+            answer(Ok(Value::Null)),
+            answer(Err(json!("no such method"))),
+            broadcast("snap.preview", json!({ "monitors": [] })),
+        ] {
+            assert_eq!(said(data.apply_event(event)), (false, false, false));
+        }
+        assert_eq!(ids(&data), ["a", "b", "c"]);
+        assert_eq!(data.usable.len(), 1);
+    }
 }
