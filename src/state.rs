@@ -1,10 +1,11 @@
 //! Application state, sampler lifecycle, window management, and services.
 
-use crate::ipc::{IpcController, IpcData, MAIN_ROLE, RectF};
+use crate::ipc::{IpcController, IpcData, MAIN_ROLE, MAIN_TITLE, RectF};
 use crate::model::*;
 use anti_webui::prelude::*;
 use anti_webui::shell::{Layer, LayerHandle, Process, RunningProcess};
 use minka_instance::{Event, Instance};
+use minka_settings::Layout;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -137,7 +138,7 @@ impl AppState {
             open_windows: signal(Vec::new()),
             overview_pending: signal(false),
             raise_pending: signal(false),
-            configured_layout: signal("auto".to_owned()),
+            configured_layout: signal(Layout::Auto.name().to_owned()),
             pad_mode: signal(false),
             pad_settled: signal(false),
             pad_lifted: signal(false),
@@ -374,10 +375,9 @@ impl AppState {
     }
 
     fn poll_settings(&self) {
-        let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
+        let Some(path) = minka_settings::path() else {
             return;
         };
-        let path = PathBuf::from(home).join(".config/minka-settings.json");
         let modified = std::fs::metadata(&path)
             .and_then(|meta| meta.modified())
             .ok();
@@ -385,18 +385,16 @@ impl AppState {
             return;
         }
         self.settings_mtime.set(modified);
+        // "duo", "general" or "auto", by MinkaShell's rule
+        // (`minka_settings::Layout::of`); a file that cannot be read, or is
+        // not JSON, is "auto".
         let layout = std::fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|data| {
-                data.get("shell")
-                    .and_then(|shell| shell.get("layout"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .filter(|layout| matches!(layout.as_str(), "duo" | "general"))
-            .unwrap_or_else(|| "auto".to_owned());
-        self.configured_layout.set_if_changed(layout);
+            .map(|data| Layout::of(&data))
+            .unwrap_or_default();
+        self.configured_layout
+            .set_if_changed(layout.name().to_owned());
     }
 
     fn prune_window_handles(&self) {
@@ -434,7 +432,7 @@ impl AppState {
                     out.push((window.id.clone(), role.to_owned()));
                 }
             };
-            claim("MinkaMon", MAIN_ROLE);
+            claim(MAIN_TITLE, MAIN_ROLE);
             for kind in WindowKind::INFO.into_iter().chain(
                 crate::model::TempKind::ALL
                     .into_iter()
@@ -582,19 +580,20 @@ impl AppState {
             return;
         }
 
+        // Floating: the compositor is asked to bring the main window up,
+        // on a thread of its own and a connection of its own (`raise.rs`),
+        // unless the window is in front already.
+        crate::raise::start();
+        // What a raise has always done besides, and still does: this app's
+        // own link to the compositor is started and asked for the windows
+        // for a quarter of a second (`ipc_active`), so the windows' roles
+        // are claimed from then on (`claim_roles`). The raise itself no
+        // longer needs their answer.
         self.raise_pending.set(true);
         self.ipc.ensure_started();
         self.ipc.request_windows();
         let state = self.clone();
         set_timeout(Duration::from_millis(250), move || {
-            let id = state.ipc_data.with(|data| {
-                data.by_role(MAIN_ROLE)
-                    .or_else(|| data.by_title("MinkaMon"))
-                    .map(|window| window.id.clone())
-            });
-            if let Some(id) = id {
-                state.ipc.activate(&id);
-            }
             state.raise_pending.set(false);
         });
     }
@@ -603,8 +602,11 @@ impl AppState {
         let tick = self.service_tick.get() + 1;
         self.service_tick.set(tick);
 
-        // A launch turned away asks for the window. Requests are not for
-        // MinkaMon: dropping one closes its connection.
+        // A launch turned away asks for the window. It is read here, on
+        // the thread that draws, and not on a thread of its own
+        // (`Instance::on_turned_away`): on the ScreenPad the answer is to
+        // lift the layer, which only this thread can do. Requests are not
+        // for MinkaMon: dropping one closes its connection.
         let events = self.instance.events().try_iter();
         let turned_away = events.filter(|event| matches!(event, Event::TurnedAway));
         if turned_away.count() > 0 {

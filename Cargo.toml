@@ -16,6 +16,9 @@ doctest = false
 minka-note = { path = "../minka-note" }
 # One MinkaMon per session ($XDG_RUNTIME_DIR/minkamon.lock), shared with the other apps.
 minka-instance = { path = "../minka-instance" }
+# Where minka-settings.json is, how `shell.layout` is read and which output is a ScreenPad:
+# MinkaShell's rules, so the monitor is on the ScreenPad when the shell is.
+minka-settings = { path = "../minka-settings" }
 
 # The toolkit is MinkaDE's AntiWebUI submodule, a sibling of this one, so every Minka app
 # builds the same revision and a toolkit fix reaches them all.

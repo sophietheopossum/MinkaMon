@@ -259,9 +259,11 @@ fn chip_shell(
         .items_center()
         .justify_center()
         .cursor(CursorIcon::Pointer)
+        // On, it is filled RED with GROUND on it, as a chosen chip is in
+        // every Minka app (28/11/2026).
         .dyn_style(move |s| {
             if active_style() {
-                s.bg(color(SURFACE_RAISED)).border_color(color(RED))
+                s.bg(color(RED)).border_color(color(RED))
             } else {
                 s.bg(Color::TRANSPARENT).border_color(color(LINE))
             }
@@ -272,7 +274,7 @@ fn chip_shell(
                 .letter_spacing(2.0_f32)
                 .dyn_style(move |s| {
                     s.text_color(if active_text() {
-                        color(TEXT)
+                        color(GROUND)
                     } else {
                         color(TEXT_MUTED)
                     })

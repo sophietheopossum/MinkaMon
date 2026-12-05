@@ -1,8 +1,9 @@
-//! ShojiWM IPC state for leader lines, overview arrangement, and raising.
+//! ShojiWM IPC state for leader lines and overview arrangement.
 //!
 //! Transport is the shared `MinkaIPC` crate. This module owns the parsed
 //! window view and the geometry maths that the QML `ShojiIpc` service and
-//! `LeaderOverlay` performed.
+//! `LeaderOverlay` performed. Raising the main window is not done over this
+//! connection: it is `raise.rs`, on `minka_ipc::raise`.
 
 use crate::model::{WindowKind, Zone, arr_at, at, bool_at, f64_at, obj_at, str_at};
 use calloop::channel::Channel;
@@ -198,10 +199,6 @@ impl IpcController {
         );
     }
 
-    pub fn activate(&self, window_id: &str) {
-        self.request("windows.activate", json!({ "windowId": window_id }));
-    }
-
     pub fn set_rect(&self, window_id: &str, rect: RectF) {
         self.request(
             "windows.setRect",
@@ -269,6 +266,10 @@ impl IpcController {
 }
 
 pub const MAIN_ROLE: &str = "minkamon.main";
+/// The main window's title, which a satellite's only starts with
+/// (`WindowKind::title`). The role is claimed for the window of this title,
+/// and until it is, a raise finds the main window by it (`raise.rs`).
+pub const MAIN_TITLE: &str = "MinkaMon";
 const CHROME_INSET: f64 = 14.0;
 const CLIENT_INSET: f64 = 16.0;
 

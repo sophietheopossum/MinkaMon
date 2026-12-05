@@ -5,23 +5,27 @@ mod ipc;
 mod model;
 mod panels;
 mod processes;
+mod raise;
 mod schematic;
 mod state;
 mod theme;
 mod widgets;
 
-use crate::ipc::leader_lines;
+use crate::ipc::{MAIN_TITLE, leader_lines};
 use crate::model::machine_is_zenbook;
 use crate::state::{AppState, MainHost};
 use crate::theme::*;
 use anti_webui::prelude::*;
 use anti_webui::shell::prelude::*;
+use minka_settings::Layout;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+/// A ScreenPad by its shape, the rule MinkaShell places its bar by
+/// (`minka_settings::is_screenpad`, over the logical size).
 fn is_screenpad(output: &Output) -> bool {
-    output.logical_size.width >= 1600 && output.logical_size.height <= 600
+    minka_settings::is_screenpad(output.logical_size.width, output.logical_size.height)
 }
 
 fn screenpad_signature(output: &Output) -> String {
@@ -62,7 +66,8 @@ fn install_screenpad_tracking(state: AppState) {
             });
         }
 
-        let pad_mode = state.configured_layout.get() != "general" && signature.is_some();
+        let pad_mode =
+            state.configured_layout.get() != Layout::General.name() && signature.is_some();
         state.pad_mode.set_if_changed(pad_mode);
 
         let desired = if !pad_mode {
@@ -84,7 +89,7 @@ fn install_main_host(state: AppState) {
         MainHost::Floating => {
             let body_state = state.clone();
             let handle = open_window(
-                WindowOptions::new().title("MinkaMon").size(620, 560),
+                WindowOptions::new().title(MAIN_TITLE).size(620, 560),
                 move || schematic::main_body(body_state, true),
             );
             state.set_main_handle(Some(handle.clone()));
