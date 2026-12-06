@@ -481,8 +481,6 @@ pub fn leader_lines(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use anti_webui::core::channel::pump;
-    use minka_ipc::fake::until;
     use std::cell::Cell;
 
     thread_local! {
@@ -492,16 +490,11 @@ pub(crate) mod tests {
         pub(crate) static ARRIVED: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// Lets what has come from the socket's thread reach this one, until
-    /// `done` says so. A test fails if that takes ten seconds. Only the
-    /// channel is run: no timer fires in a test, MinkaMon's service ticker
-    /// included.
-    pub(crate) fn wait(what: &str, mut done: impl FnMut() -> bool) {
-        until(what, || {
-            pump();
-            done()
-        });
-    }
+    // How a test lets what has come from the socket's thread reach this
+    // one, until `done` says so. It fails if that takes ten seconds. Only
+    // the channel is run: no timer fires in a test, MinkaMon's service
+    // ticker included.
+    pub(crate) use anti_webui::app::headless::pump_until as wait;
 
     #[test]
     fn with_no_way_made_nothing_is_started() {
