@@ -17,11 +17,6 @@ use minka_ipc::raise::{self, Raise};
 use minka_ipc::{IpcClient, RequestError};
 use serde_json::Value;
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
-
-/// How long one raise may take, both requests together. The compositor
-/// answers in a few milliseconds; this is for one that is stalled.
-const RAISE_WAIT: Duration = Duration::from_secs(2);
 
 /// What the log calls the window that was looked for.
 const WINDOW: &str = "role minkamon.main or title MinkaMon";
@@ -46,7 +41,7 @@ pub fn main_window(view: &Value) -> Raise {
 /// and, unless the main window is in front already, to activate it.
 fn raise_main() -> Result<Raise, RequestError> {
     let socket = IpcClient::socket_path().ok_or(RequestError::NoSocket)?;
-    raise::raise_chosen_at(&socket, main_window, RAISE_WAIT)
+    raise::raise_chosen_at(&socket, main_window, raise::WAIT)
 }
 
 /// Raises the main window on a thread of its own, for the compositor's
