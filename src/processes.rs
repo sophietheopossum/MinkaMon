@@ -154,10 +154,12 @@ fn header_cell(
 }
 
 fn send_signal(pid: i64, signal: &'static str) {
-    let _ = std::process::Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg(pid.to_string())
-        .spawn();
+    // Logged: a kill that is refused says so in MinkaMon's log, as before.
+    let _ = minka_ipc::child::detach_logged(
+        std::process::Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(pid.to_string()),
+    );
 }
 
 fn fixed_cell(width: f32, align_right: bool, align_center: bool, child: Text) -> Div {
